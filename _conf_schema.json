@@ -1,0 +1,38 @@
+{
+    "radicale_url": {
+        "description": "Radicale 服务器地址",
+        "type": "string",
+        "default": "",
+        "hint": "例如 http://IP地址:端口号/"
+    },
+    "radicale_username": {
+        "description": "Radicale 用户名",
+        "type": "string",
+        "default": "",
+        "hint": "留空则不需要认证"
+    },
+    "radicale_password": {
+        "description": "Radicale 密码",
+        "type": "string",
+        "default": "",
+        "hint": "留空则不需要认证"
+    },
+    "calendar_name": {
+        "description": "日历名称",
+        "type": "string",
+        "default": "AstrBot日程",
+        "hint": "如果该日历不存在，插件会自动创建"
+    },
+    "default_duration_hours": {
+        "description": "默认事件持续时间（小时）",
+        "type": "int",
+        "default": 1,
+        "hint": "当用户未指定结束时间时，使用此默认值"
+    },
+    "auto_clean_days": {
+        "description": "自动清理过期日程（天）",
+        "type": "int",
+        "default": 0,
+        "hint": "自动删除N天前已结束的日程，0=禁用。如30表示删除30天前的过期日程"
+    }
+}
