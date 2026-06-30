@@ -109,6 +109,8 @@ def _parse_ics_events(ics_text: str) -> List[Dict]:
                     pass
             elif key == "COMPLETED":
                 evt["completed"] = val
+            elif key == "RELATED-TO":
+                evt["parent_uid"] = val.split(";")[-1].strip()  # 可能带 RELTYPE 参数
         if evt.get("uid"):
             events.append(evt)
     return events
@@ -571,8 +573,9 @@ class AstrScheduleSync(Star):
         categories: str = None,
         priority: int = None,
         reminder_minutes = None,
+        parent_uid: str = None,
     ):
-        """向用户的日历中添加一个待办事项（VTODO）。当用户说要"添加待办""记一个任务""提醒我XXX"时调用。
+        """向用户的日历中添加一个待办事项（VTODO）。支持父子任务嵌套。当用户说要"添加待办""记一个任务""提醒我XXX"时调用。
 
         Args:
             summary(string): 待办标题或内容，例如"买牛奶"、"提交报告"
@@ -582,6 +585,7 @@ class AstrScheduleSync(Star):
             categories(string): 分类标签，可选。如"个人"或"工作,重要"
             priority(int): 优先级1-9，可选。1=最高，5=中等，9=最低
             reminder_minutes(int): 提前提醒时间，可选。只能从 [0,5,15,30,60,120,1440,2880,10080] 中选择，支持数组
+            parent_uid(string): 父任务UID，可选。传入后该待办将成为指定父任务的子任务
         """
         if not getattr(self, "_connected", False):
             return "⚠️ 未连接到 Radicale 服务器，无法创建待办。"
@@ -600,7 +604,7 @@ class AstrScheduleSync(Star):
             summary, due=dt_due, dtstart=dt_start,
             description=description, categories=categories,
             priority=priority, reminder_minutes=reminder_minutes,
-            uid=todo_uid,
+            parent_uid=parent_uid, uid=todo_uid,
         )
 
         try:
@@ -663,13 +667,34 @@ class AstrScheduleSync(Star):
                 all_items = [e for e in all_items if (e.get("status") or "NEEDS-ACTION") not in ("COMPLETED", "CANCELLED")]
 
             total = len(all_items)
-            items = all_items[:limit]
-            if not items:
+            if not all_items:
                 return "📋 没有找到待办事项。"
 
-            lines = [f"📋 共 {total} 条待办（显示前 {len(items)} 条）："]
-            for i, it in enumerate(items, 1):
-                lines.append(self._format_event_line(i, it))
+            # 构建父子树：父任务排前面，子任务紧随其后缩进
+            uid_set = {e.get("uid") for e in all_items}
+            parents = [e for e in all_items if e.get("parent_uid") not in uid_set]
+            # 确保所有项都被包含（处理孤立 parent_uid）
+            seen = {e.get("uid") for e in parents}
+            for e in all_items:
+                if e.get("uid") not in seen:
+                    parents.append(e)
+
+            def _render_tree(nodes, indent=0, counter=[0]):
+                result = []
+                for node in nodes:
+                    if counter[0] >= limit:
+                        break
+                    counter[0] += 1
+                    prefix = "   " * indent + ("└─ " if indent > 0 else "")
+                    line = self._format_event_line(counter[0], node, prefix=prefix)
+                    result.append(line)
+                    children = [e for e in all_items if e.get("parent_uid") == node.get("uid")]
+                    if children:
+                        result.extend(_render_tree(children, indent + 1, counter))
+                return result
+
+            lines = [f"📋 共 {total} 条待办（显示前 {min(limit, total)} 条）："]
+            lines.extend(_render_tree(parents))
             return "\n".join(lines)
         except Exception as e:
             logger.error(f"AstrScheduleSync: 查询待办失败: {e}")
@@ -692,6 +717,7 @@ class AstrScheduleSync(Star):
         priority: int = None,
         status: str = None,
         reminder_minutes = None,
+        parent_uid: str = None,
     ):
         """修改日历中已存在的待办事项。
 
@@ -705,6 +731,7 @@ class AstrScheduleSync(Star):
             priority(int): 新优先级1-9，可选
             status(string): 新状态，可选。NEEDS-ACTION/IN-PROCESS/COMPLETED/CANCELLED
             reminder_minutes(int): 新提醒时间，可选
+            parent_uid(string): 新父任务UID，可选。传空字符串可取消父子关系
         """
         if not getattr(self, "_connected", False):
             return "⚠️ 未连接到 Radicale 服务器，无法修改待办。"
@@ -729,6 +756,11 @@ class AstrScheduleSync(Star):
         new_priority = priority if priority is not None else existing.get("priority")
         new_status = status if status is not None else existing.get("status")
         new_reminder = reminder_minutes if reminder_minutes is not None else None
+        # parent_uid: 显式传入 → 使用（空字符串=清除）；未传 → 保留原有
+        if parent_uid is not None:
+            new_parent = parent_uid if parent_uid.strip() else None
+        else:
+            new_parent = existing.get("parent_uid")
 
         if new_reminder is None:
             alarms = re.findall(r"TRIGGER:-PT(\d+)M", existing_ics, re.IGNORECASE)
@@ -744,6 +776,7 @@ class AstrScheduleSync(Star):
             priority=new_priority,
             status=new_status,
             reminder_minutes=new_reminder,
+            parent_uid=new_parent,
             uid=todo_uid,
         )
 
@@ -815,6 +848,89 @@ class AstrScheduleSync(Star):
         except Exception as e:
             logger.error(f"AstrScheduleSync: 标记完成待办失败: {e}")
             return f"❌ 标记完成待办失败: {e}"
+
+    # ═══════════════════════════════════════════════════════════════
+    # 工具 10: batch_add_todos — 批量创建待办
+    # ═══════════════════════════════════════════════════════════════
+
+    @filter.llm_tool(name="batch_add_todos")
+    async def batch_add_todos(
+        self,
+        event: AstrMessageEvent,
+        todos: list,
+    ):
+        """批量创建多个待办事项。用于一次性创建大量子任务或清单。
+
+        Args:
+            todos(array): 待办列表。每项格式：{"summary":"标题","parent_uid":"父UID(可选)","priority":5,"categories":"标签(可选)","due":"截止时间(可选)","description":"描述(可选)"}
+        """
+        if not getattr(self, "_connected", False):
+            return '{"created":0,"uids":[],"errors":["未连接到 Radicale 服务器"]}'
+
+        if not todos or not isinstance(todos, list):
+            return '{"created":0,"uids":[],"errors":["todos 必须是非空数组"]}'
+
+        cal_url = await self._resolve_calendar_url()
+        created = 0
+        uids = []
+        errors = []
+
+        for i, item in enumerate(todos):
+            if not isinstance(item, dict) or "summary" not in item:
+                errors.append(f"[{i}] 缺少 summary 字段")
+                continue
+
+            summary = item["summary"]
+            parent_uid = item.get("parent_uid", "")
+            priority = item.get("priority", 5)
+            categories = item.get("categories", "")
+            due_raw = item.get("due", "")
+            description = item.get("description", "")
+            start_time_raw = item.get("start_time", "")
+            reminder_minutes = item.get("reminder_minutes")
+
+            # 解析时间
+            dt_due = dateparser.parse(due_raw, languages=["zh"]) if due_raw else None
+            if due_raw and not dt_due:
+                errors.append(f"[{i}] 无法解析截止时间「{due_raw}」")
+                continue
+            dt_start = dateparser.parse(start_time_raw, languages=["zh"]) if start_time_raw else None
+            if start_time_raw and not dt_start:
+                errors.append(f"[{i}] 无法解析开始时间「{start_time_raw}」")
+                continue
+
+            # 校验 priority
+            try:
+                prio = int(priority) if priority else 5
+                if prio < 1 or prio > 9:
+                    prio = 5
+            except (ValueError, TypeError):
+                prio = 5
+
+            todo_uid = f"{uuid.uuid4()}@astrbot-todo"
+            ics_data = self._generate_vtodo(
+                summary,
+                due=dt_due,
+                dtstart=dt_start,
+                description=description or None,
+                categories=categories or None,
+                priority=prio,
+                reminder_minutes=reminder_minutes,
+                parent_uid=parent_uid or None,
+                uid=todo_uid,
+            )
+
+            try:
+                event_url = f"{cal_url}{todo_uid}.ics"
+                await self._put_event(event_url, ics_data)
+                created += 1
+                uids.append(todo_uid)
+            except Exception as e:
+                errors.append(f"[{i}]「{summary}」上传失败: {e}")
+
+        logger.info(f"AstrScheduleSync: 批量创建待办 {created}/{len(todos)} 条")
+        import json
+        return json.dumps({"created": created, "uids": uids, "errors": errors}, ensure_ascii=False)
 
     # ── ICS 生成 ─────────────────────────────────────────────────────
 
@@ -891,9 +1007,10 @@ class AstrScheduleSync(Star):
         priority: int = None,
         status: str = None,
         reminder_minutes = None,
+        parent_uid: str = None,
         uid: str = None,
     ) -> str:
-        """生成 VTODO 组件的 ICS 字符串。"""
+        """生成 VTODO 组件的 ICS 字符串，支持父子嵌套。"""
         todo_uid = uid or f"{uuid.uuid4()}@astrbot-todo"
         dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -920,6 +1037,8 @@ class AstrScheduleSync(Star):
         if categories:
             cats = categories if isinstance(categories, str) else ",".join(categories)
             lines.append(f"CATEGORIES:{cats}")
+        if parent_uid:
+            lines.append(f"RELATED-TO;RELTYPE=PARENT:{parent_uid}")
         status_val = status or "NEEDS-ACTION"
         if status_val.upper() in ("NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"):
             lines.append(f"STATUS:{status_val.upper()}")
@@ -973,8 +1092,8 @@ class AstrScheduleSync(Star):
 
     @staticmethod
     @staticmethod
-    def _format_event_line(index: int, evt: dict) -> str:
-        """格式化单条日程/待办为一行展示文本。"""
+    def _format_event_line(index: int, evt: dict, prefix: str = "") -> str:
+        """格式化单条日程/待办为一行展示文本。prefix 用于子树缩进。"""
         uid = evt.get("uid", "?")
         summary = evt.get("summary", "无标题")
         is_todo = evt.get("_type") == "VTODO"
@@ -1008,9 +1127,10 @@ class AstrScheduleSync(Star):
             time_str = f"⏰ {start} → {end}"
             status_icon = " ✅" if status == "CANCELLED" else (" ❓" if status == "TENTATIVE" else "")
 
-        line1 = f"{index}.{status_icon}{type_icon} {summary}{prio_str}"
-        line2 = f"   {time_str}{loc}{repeat}{tag}"
-        return f"{line1}\n{line2}\n   🆔 `{uid}`"
+        line1 = f"{prefix}{index}.{status_icon}{type_icon} {summary}{prio_str}"
+        indent = "   " * (len(prefix) // 3 + 1) if prefix else "   "
+        line2 = f"{indent}{time_str}{loc}{repeat}{tag}"
+        return f"{line1}\n{line2}\n{indent}🆔 `{uid}`"
 
     # ── Radicale / CalDAV 操作 ──────────────────────────────────────
 
