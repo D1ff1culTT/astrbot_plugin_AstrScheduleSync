@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.0 (2026-06-14)
+
+### ✨ New Features
+- **父子任务嵌套** — VTODO 支持 `RELATED-TO;RELTYPE=PARENT`，`add_todo`/`edit_todo` 新增 `parent_uid`
+- **批量创建待办** — `batch_add_todos` 工具，一次性创建多条待办，某条失败不影响其他
+- 待办列表树状缩进显示 (`└─`)
+
+### 🔧 Refined
+- 提醒时间限定为 9 个标准值 (0/5/15/30/60/120/1440/2880/10080)
+- 移除不支持的响铃功能 (`ACTION:AUDIO`)
+- 配置项 `auto_clean_days` 支持过期日程自动清理
+
 ## v1.0.0 (2026-06-14)
 
 ### 🎉 Initial Release

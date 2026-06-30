@@ -1,6 +1,6 @@
 name: AstrScheduleSync # 插件唯一识别名，以 astrbot_plugin_ 前缀开头
 display_name: 多端日程同步管理 # 用于展示的名字
 desc: 让 AstrBot Agent 通过自然语言创建/查询/修改/删除日历事件和待办，自动同步到 Radicale CalDAV 服务器。支持智能时间解析（如"明天下午3点"），自动生成 ICS 标准格式并上传。 # 插件简短描述
-version: v1.0.0 # 插件版本号
+version: v1.1.0 # 插件版本号
 author: D1ff1culTT # 作者
 repo: https://github.com/D1ff1culTT/astrbot_plugin_AstrScheduleSync # 插件的仓库地址
